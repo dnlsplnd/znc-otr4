@@ -28,11 +28,12 @@ PRIVMSG = re.compile(r"^PRIVMSG (\S+) :(.*)$", re.S)
 class Endpoint:
     """One ZNC user with the OTR module loaded."""
 
-    def __init__(self, nick, network="testnet", clients=1):
+    def __init__(self, nick, network="testnet", clients=1, isupport=None):
         self.nick = nick
         self.clients = [fake_znc.Client("client%d" % i)
                         for i in range(clients)]
-        self.network = fake_znc.Network(network, nick, self.clients)
+        self.network = fake_znc.Network(network, nick, self.clients,
+                                        isupport=isupport)
         self.module = OTRModule()
         self.module._network = self.network
         self.module._client = self.clients[0] if self.clients else None
@@ -72,6 +73,9 @@ class Endpoint:
         return None
 
     # -- inspection ---------------------------------------------------------
+
+    def peer_id_for(self, nick):
+        return self.module.peer_for(nick).our_id
 
     def drain_wire(self):
         lines, self.module.irc_out = self.module.irc_out, []
@@ -268,6 +272,140 @@ class OTRModuleTest(unittest.TestCase):
             if delivered is not None:
                 shown.append(delivered)
         self.assertEqual(shown, ["still you?"])
+
+    # -- recovering from a broken handshake ---------------------------------
+
+    def test_restarting_after_our_own_nick_change_still_works(self):
+        """The reported failure: start, rename, start again -> Auth-R failed.
+
+        Our own nick goes into the handshake transcript, so a session created
+        under the old nick computes something the peer cannot match.
+        """
+        self.alice.command("start bob")
+        self.alice.drain_wire()                 # bob never answers the first
+
+        self.alice.network.SetCurNick("alice2")
+        self.alice.module.OnNick(fake_znc.Nick("alice"), "alice2", [])
+
+        self.alice.drain_module()
+        self.alice.command("start bob")
+        self.assertEqual(self.alice.module.sessions["bob"].our_id,
+                         "testnet/alice2")
+
+        # Drive the handshake with bob seeing the new nick, as he would.
+        for _ in range(6):
+            moved = False
+            for line in self.alice.drain_wire():
+                match = PRIVMSG.match(line)
+                self.bob.deliver("alice2", match.group(2))
+                moved = True
+            for line in self.bob.drain_wire():
+                match = PRIVMSG.match(line)
+                self.alice.deliver("bob", match.group(2))
+                moved = True
+            if not moved:
+                break
+
+        output = " ".join(self.alice.drain_module())
+        self.assertNotIn("failed", output.lower(), output)
+        self.assertTrue(self.alice.module.sessions["bob"].is_encrypted())
+
+    def test_authentication_failure_unwedges_the_session(self):
+        """The reported error itself: the session must not stay stuck.
+
+        Reproduced by desynchronising the handshake identities, which is what
+        a nick change used to do.
+        """
+        self.alice.command("start bob")
+        session = self.alice.module.sessions["bob"]
+        session.our_id = "testnet/somebody-else"
+
+        self.wire.pump()
+        output = " ".join(self.alice.drain_module())
+        self.assertIn("Auth-R authentication failed", output)
+
+        # Previously this stayed in waiting_auth_r and queued forever.
+        self.assertEqual(session.state, "start")
+        self.assertEqual(self.alice.send("bob", "does this go out?"),
+                         fake_znc.CONTINUE)
+
+    def test_garbage_cannot_be_used_to_reset_a_handshake(self):
+        """A malformed message is not proof of anything, so it decides nothing.
+
+        Letting any passer-by unwind a handshake by sending junk would hand
+        them a cheap downgrade to plaintext; the timeout is what clears a
+        handshake that genuinely cannot finish.
+        """
+        self.alice.command("start bob")
+        self.alice.drain_wire()
+        session = self.alice.module.sessions["bob"]
+
+        self.alice.deliver("bob", "?OTR:AAQ2.")
+        self.assertEqual(session.state, "waiting_auth_r")
+
+    def test_a_stalled_handshake_times_out(self):
+        self.alice.command("start bob")
+        self.alice.drain_wire()
+        session = self.alice.module.sessions["bob"]
+
+        self.alice.send("bob", "typed while waiting")
+        self.assertEqual(session.state, "waiting_auth_r")
+        self.assertEqual(self.alice.drain_wire(), [], "must not go out clear")
+
+        session.last_activity -= 10000
+        self.alice.module.expire_sessions()
+
+        self.assertEqual(session.state, "start")
+        output = " ".join(self.alice.drain_module())
+        self.assertIn("timed out", output)
+        self.assertIn("typed while waiting", output,
+                      "the user must be told which messages never went out")
+
+    def test_finish_clears_a_stuck_handshake(self):
+        self.alice.command("start bob")
+        self.alice.drain_wire()
+        self.alice.drain_module()
+
+        self.alice.command("finish bob")
+        self.assertEqual(self.alice.module.sessions["bob"].state, "start")
+        output = " ".join(self.alice.drain_module())
+        self.assertIn("Abandoned", output)
+
+    def test_handshake_name_comes_from_the_server_not_zncs_label(self):
+        """Two people who label the network differently must still agree."""
+        alice = Endpoint("alice", network="my-znc-label",
+                         isupport={"NETWORK": "Libera.Chat"})
+        bob = Endpoint("bob", network="totally-different-label",
+                       isupport={"NETWORK": "Libera.Chat"})
+        self.addCleanup(alice.destroy)
+        self.addCleanup(bob.destroy)
+
+        wire = Wire(alice, bob)
+        alice.command("start bob")
+        wire.pump()
+
+        self.assertEqual(alice.module.sessions["bob"].our_id,
+                         "libera.chat/alice")
+        self.assertTrue(alice.module.sessions["bob"].is_encrypted(),
+                        " ".join(alice.drain_module()))
+
+        # ...while storage still keys off ZNC's own stable label.
+        self.assertIsNotNone(
+            alice.module.store.get_fingerprint("my-znc-label", "bob"))
+
+    def test_handshake_name_can_be_overridden(self):
+        self.alice.command("network Libera.Chat")
+        self.assertEqual(self.alice.peer_id_for("bob"), "libera.chat/alice")
+        self.alice.command("network auto")
+        self.assertEqual(self.alice.peer_id_for("bob"), "testnet/alice")
+
+    def test_status_shows_the_handshake_identities(self):
+        self.establish()
+        self.alice.drain_module()
+        self.alice.command("status bob")
+        output = " ".join(self.alice.drain_module())
+        self.assertIn("testnet/alice", output)
+        self.assertIn("testnet/bob", output)
 
     def test_quit_closes_the_session(self):
         self.establish()

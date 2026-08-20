@@ -59,11 +59,25 @@ class Client:
         return self._self_message
 
 
+class IRCSock:
+    """Only the ISUPPORT lookup the OTR module needs."""
+
+    def __init__(self, isupport=None):
+        self._isupport = isupport or {}
+
+    def GetISupport(self, key, default=""):
+        return self._isupport.get(key, default)
+
+
 class Network:
-    def __init__(self, name, nick, clients=None):
+    def __init__(self, name, nick, clients=None, isupport=None):
         self._name = name
         self._nick = nick
         self._clients = clients if clients is not None else []
+        self._ircsock = IRCSock(isupport) if isupport is not None else None
+
+    def GetIRCSock(self):
+        return self._ircsock
 
     def GetName(self):
         return self._name

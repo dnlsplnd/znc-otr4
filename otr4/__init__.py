@@ -40,12 +40,23 @@ TIMER_INTERVAL = 60
 
 
 class Peer:
-    """Identifies one correspondent on the network this module is loaded on."""
+    """Identifies one correspondent on the network this module is loaded on.
 
-    __slots__ = ("network", "nick", "our_nick")
+    Two different names for the network are in play here, deliberately.
+    `network` is ZNC's own label for it, which is whatever the user typed when
+    adding it, and it keys the stored keys and fingerprints -- so it has to
+    stay stable no matter what the server says.  `realm` is the name that goes
+    into the handshake transcript, which both ends must derive *identically*
+    or the handshake cannot authenticate; it defaults to the network name the
+    server advertises in ISUPPORT, which is the only value the two of you can
+    independently agree on.
+    """
 
-    def __init__(self, network, nick, our_nick):
+    __slots__ = ("network", "realm", "nick", "our_nick")
+
+    def __init__(self, network, nick, our_nick, realm=None):
         self.network = network
+        self.realm = realm or network
         self.nick = nick
         self.our_nick = our_nick
 
@@ -63,11 +74,11 @@ class Peer:
 
     @property
     def our_id(self):
-        return "%s/%s" % (self.network.lower(), self.our_nick.lower())
+        return "%s/%s" % (self.realm.lower(), self.our_nick.lower())
 
     @property
     def their_id(self):
-        return "%s/%s" % (self.network.lower(), self.nick.lower())
+        return "%s/%s" % (self.realm.lower(), self.nick.lower())
 
 
 class ExpiryTimer(znc.Timer):
@@ -129,12 +140,47 @@ class otr4(znc.Module):
         return network.GetCurNick() if network else ""
 
     def peer_for(self, nick):
-        return Peer(self.network_name(), nick, self.our_nick())
+        return Peer(self.network_name(), nick, self.our_nick(),
+                    realm=self.identity_realm())
+
+    def identity_realm(self):
+        """The network name that goes into the handshake transcript.
+
+        Both ends have to derive the same string. ZNC's own label for a
+        network is whatever the user typed when adding it, so it is no use
+        here; the name the server advertises in ISUPPORT is the same for
+        everyone connected to it. An explicit override wins over both, because
+        no amount of guessing can guarantee agreement with an arbitrary
+        client on the other end.
+        """
+        override = self.store.get_option("identity_realm")
+        if override:
+            return override
+        network = self.GetNetwork()
+        if network is not None:
+            try:
+                sock = network.GetIRCSock()
+                if sock is not None:
+                    advertised = sock.GetISupport("NETWORK", "")
+                    if advertised:
+                        return advertised
+            except Exception:
+                pass
+        return self.network_name()
 
     def get_session(self, peer, create=True):
         existing = self.sessions.get(peer.key)
-        if existing is not None or not create:
+        if existing is not None:
+            # Both nicks go into the DAKE transcript, so a session created
+            # before a nick change would compute a different transcript than
+            # the peer does and fail to authenticate.  Refresh whenever no
+            # handshake is currently relying on the value.
+            if existing.state == session_mod.STATE_START:
+                existing.our_id = peer.our_id
+                existing.their_id = peer.their_id
             return existing
+        if not create:
+            return None
 
         account = self.store.account(peer.account_id)
         policy = self.store.policy(peer.account_id, peer.peer_id)
@@ -265,6 +311,11 @@ class otr4(znc.Module):
             elif kind == "queued":
                 self.notify(peer, "Message queued until encryption is "
                                   "established.")
+            elif kind == "dake_failed":
+                self.notify(peer, "%d message(s) typed during the handshake "
+                                  "were NOT sent:" % len(detail))
+                for text in detail:
+                    self.notify(peer, "  %s" % text)
             elif kind == "flushed":
                 for text in detail:
                     self.echo_to_clients(peer, text)
@@ -493,13 +544,17 @@ class otr4(znc.Module):
         return znc.CONTINUE
 
     def OnNick(self, nick, new_nick, chans):
-        """Follow a renamed peer.
+        """Follow a renamed peer, or notice that we renamed ourselves.
 
-        The conversation is authenticated by their long-term key, not by the
-        nick they happen to be using, so the session survives the rename.
+        The conversation is authenticated by the peer's long-term key, not by
+        the nick they happen to be using, so a session survives the rename.
+        The handshake is a different matter: both nicks are bound into its
+        transcript, so a rename while one is in flight dooms it.
         """
         try:
             old = nick.GetNick()
+            if old and new_nick and new_nick.lower() == self.our_nick().lower():
+                return self._on_our_own_nick_change(old, new_nick)
             session = self.sessions.pop(old.lower(), None) if old else None
             if session is None:
                 return znc.CONTINUE
@@ -512,6 +567,25 @@ class otr4(znc.Module):
                             "follows them." % (old, new_nick))
         except Exception:
             pass
+        return znc.CONTINUE
+
+    def _on_our_own_nick_change(self, old, new_nick):
+        """Re-derive our side of every handshake identity."""
+        for name, session in list(self.sessions.items()):
+            peer = self.peer_for(name)
+            if session.state in (session_mod.STATE_WAITING_AUTH_R,
+                                 session_mod.STATE_WAITING_AUTH_I):
+                # The peer computes the transcript from the nick they can see,
+                # which just changed underneath them.  This handshake can no
+                # longer authenticate, so say so rather than let it time out
+                # into a confusing failure minutes later.
+                self.drive(peer, session.reset())
+                self.notify(peer, "You changed nick from %s to %s during the "
+                                  "OTRv4 handshake, which cannot complete "
+                                  "across a rename. Run 'start %s' again."
+                            % (old, new_nick, name))
+            if not session.is_encrypted():
+                session.our_id = peer.our_id
         return znc.CONTINUE
 
     def is_channel(self, name):
@@ -551,6 +625,8 @@ class otr4(znc.Module):
         "  fingerprint [nick]        show your fingerprint, or a peer's",
         "  fingerprints              list all stored fingerprints",
         "  policy <%s> [nick]" % "|".join(POLICIES),
+        "  network [name|auto]       the network name used in handshakes;",
+        "                            both ends must agree on it",
         "  keygen                    generate a new long-term key",
         "  version                   show the module version",
     ]
@@ -582,6 +658,8 @@ class otr4(znc.Module):
             return self.command_policy(args)
         if name == "keygen":
             return self.command_keygen()
+        if name in ("network", "realm"):
+            return self.command_realm(args)
 
         # The remaining commands act on one peer.  A leading argument is that
         # peer only when it is not itself the payload of the command.
@@ -647,15 +725,29 @@ class otr4(znc.Module):
 
     def command_start(self, peer):
         session = self.get_session(peer)
+        if not session.is_encrypted():
+            # Drop any half-finished handshake first: it may have been built
+            # under a nick we no longer have, and it would go on queueing
+            # messages instead of sending them.
+            self.drive(peer, session.reset())
+            session.our_id = peer.our_id
+            session.their_id = peer.their_id
         self.drive(peer, session.start())
         return znc.CONTINUE
 
     def command_finish(self, peer):
         session = self.sessions.get(peer.key)
-        if session is None or not session.is_encrypted():
-            self.notify(peer, "No encrypted conversation to end.")
+        if session is None or session.state == session_mod.STATE_START:
+            self.notify(peer, "No OTRv4 conversation to end.")
             return znc.CONTINUE
-        self.drive(peer, session.end())
+        if session.is_encrypted():
+            self.drive(peer, session.end())
+        else:
+            # Mid-handshake or finished: there is nothing to tell the peer,
+            # but the session still has to be cleared or it keeps queueing.
+            self.drive(peer, session.reset())
+            self.notify(peer, "Abandoned the unfinished OTRv4 handshake; "
+                              "messages are going out in the clear again.")
         return znc.CONTINUE
 
     def command_status(self, peer):
@@ -678,6 +770,10 @@ class otr4(znc.Module):
                 self.PutModule("  secure session id: %s %s"
                                % (session.ssid[:4].hex(),
                                   session.ssid[4:].hex()))
+        self.PutModule("  handshake identities: %s <-> %s"
+                       % (session.our_id, session.their_id))
+        self.PutModule("  (both ends must derive these identically, or the "
+                       "handshake fails to authenticate)")
         return znc.CONTINUE
 
     def require_encrypted(self, peer):
@@ -797,6 +893,40 @@ class otr4(znc.Module):
 
         for nick, session in self.sessions.items():
             session.policy = policy_flags(self.store.policy(network, nick))
+        return znc.CONTINUE
+
+    def command_realm(self, args):
+        """Show or override the network name used in handshake transcripts."""
+        if not args:
+            override = self.store.get_option("identity_realm")
+            self.PutModule("Handshake network name: %s (%s)"
+                           % (self.identity_realm(),
+                              "set here" if override
+                              else "from the server, or ZNC's network name"))
+            self.PutModule("Your handshake identity: %s"
+                           % self.peer_for("someone").our_id)
+            self.PutModule("If a handshake fails with 'authentication "
+                           "failed', check this matches what the other end "
+                           "calls this network, and set it with "
+                           "'network <name>' if it does not.")
+            return znc.CONTINUE
+
+        value = args[0]
+        if value.lower() in ("auto", "-", "default"):
+            self.store.set_option("identity_realm", None)
+            self.PutModule("Handshake network name back to automatic: %s"
+                           % self.identity_realm())
+        else:
+            self.store.set_option("identity_realm", value)
+            self.PutModule("Handshake network name is now %r." % value)
+
+        # Anything already negotiated used the old value; anything not yet
+        # started will pick the new one up on its own.
+        for nick, session in list(self.sessions.items()):
+            if not session.is_encrypted():
+                self.drive(self.peer_for(nick), session.reset())
+        self.PutModule("Run 'start <nick>' again for any conversation that "
+                       "was mid-handshake.")
         return znc.CONTINUE
 
     def command_keygen(self):

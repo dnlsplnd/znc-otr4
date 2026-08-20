@@ -218,6 +218,7 @@ then omit it.
 | Command | Effect |
 | --- | --- |
 | `policy <policy> [nick]` | Set the policy for the network, or for one peer. |
+| `network [name\|auto]` | Show or override the network name used in handshakes. Both ends must derive the same one. |
 | `help` | The command list. |
 | `version` | Module version. |
 
@@ -334,8 +335,21 @@ incoming path deliberately fails *open*, because the worst case there is that
 you see an unreadable blob, and silently losing a message would be worse.
 
 **Sessions follow a renamed peer.** OTR authenticates the long-term key, not
-the nick, so a `NICK` change carries the session with it and you are told. A
-`QUIT` closes the session.
+the nick, so a `NICK` change carries an established session with it and you
+are told. A `QUIT` closes the session.
+
+**A handshake, though, cannot survive a rename** — both nicks are bound into
+its transcript, so if either side changes nick mid-handshake it can no longer
+authenticate. Changing your own nick while one is in flight abandons it with
+an explanation, rather than leaving you to meet the failure later.
+
+**A handshake that cannot finish is abandoned, not left in place.** While one
+is in flight, outgoing messages are queued rather than sent in the clear —
+which is right, but it means a handshake that never completes would quietly
+swallow everything you type. Failed and unanswered handshakes are therefore
+reset (after two minutes for one that simply goes unanswered), and you are
+told which messages never went out so you can send them again. `finish` clears
+a stuck handshake at any time.
 
 **Idle sessions expire** after two hours, and their keys are discarded.
 
@@ -447,6 +461,29 @@ Two implementations that disagree on either point will complete a handshake and
 then fail to exchange messages. If you are testing against another OTRv4
 implementation and see exactly that, this is the first place to look.
 
+### Agreeing on the participant identifiers
+
+Because `phi` binds `network/nick` for both parties, the two ends must derive
+**byte-identical** strings or the handshake fails to authenticate. The nicks
+take care of themselves. The network name does not: IRC has no canonical name
+for a network that every client agrees on, and ZNC's own label for one is
+simply whatever you typed when you added it.
+
+So the name used here is, in order of preference:
+
+1. an explicit override — `/msg *otr4 network Libera.Chat`
+2. the `NETWORK` token the server advertises in ISUPPORT, which is the same
+   for everyone connected to it
+3. ZNC's label for the network, as a last resort
+
+This is deliberately kept separate from the name used for storage, which stays
+tied to ZNC's label so that your keys and fingerprints do not move when a
+server changes what it advertises.
+
+If the other end derives something different — a client that uses its own
+configured name for the network, say — set the override on one side so they
+match. `status` and `network` both print the identity in use.
+
 ## Troubleshooting
 
 **`Unable to load module otr4`** — `modpython` is not loaded. Run
@@ -462,6 +499,24 @@ other end probably has no OTRv4 support; there is no OTRv3 fallback.
 
 **Messages arrive very slowly** — ZNC's flood protection meeting OTRv4's
 padding. `/msg *status SetFloodRate 0.3`.
+
+**`OTR error: Auth-R authentication failed`** (or `Auth-I`) — the two ends
+computed different handshake transcripts, so the signature could not verify.
+It means one of three things:
+
+1. **Your nick changed** between starting the handshake and completing it.
+   Both nicks are bound into the transcript. The module notices this and tells
+   you; just run `start` again.
+2. **You disagree about the network's name.** The transcript includes it, and
+   your client and theirs may not call this network the same thing. Compare
+   `/msg *otr4 network` on both ends and set them to match:
+   `/msg *otr4 network Libera.Chat`. See
+   [Interoperability](#interoperability).
+3. **Someone really is interfering.** If neither of the above explains it, do
+   not brush past it.
+
+`status` prints the exact identity strings being used, which is the fastest
+way to tell case 2 from case 3.
 
 **`Unreadable encrypted message`** — usually one side restarted and lost its
 session keys while the other kept sending. Run `finish` on both ends and

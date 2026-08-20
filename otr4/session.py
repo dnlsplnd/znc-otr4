@@ -35,6 +35,12 @@ STATE_FINISHED = "finished"
 # How long a session may sit idle before its keys are discarded.
 SESSION_EXPIRY = 2 * 3600
 
+# How long an unanswered or failed handshake may sit before it is abandoned.
+# While a DAKE is in flight outgoing messages are queued rather than sent in
+# the clear, so a handshake that can never complete must not be allowed to go
+# on collecting them forever.
+DAKE_TIMEOUT = 120
+
 # Messages larger than this are fragmented before hitting IRC.
 DEFAULT_MAX_SIZE = 400
 
@@ -171,6 +177,27 @@ class Session:
         writer.raw(crypto.hwc(usage_phi, self._phi(), 64))
         return writer.bytes()
 
+    def _abandon_dake(self, result, reason):
+        """Unwind a handshake that cannot complete.
+
+        Leaving the session in a WAITING state would wedge it: `send()` queues
+        rather than transmits while a DAKE is in flight, so every later message
+        would be swallowed with no way back short of reloading the plugin.
+        Returning to START restores plaintext behaviour, and the messages that
+        were queued are handed back so the user can be told they never went
+        out rather than having them silently vanish -- or silently appear much
+        later, in the middle of some other conversation.
+        """
+        unsent = list(self.outgoing_queue)
+        self.outgoing_queue = []
+        self._reset()
+        self.state = STATE_START
+        if reason:
+            result.event("error", reason)
+        if unsent:
+            result.event("dake_failed", unsent)
+        return result
+
     def _reset(self):
         self.ratchet.wipe()
         self.ratchet = ratchet.DoubleRatchet()
@@ -221,6 +248,7 @@ class Session:
             .bytes()
         )
         self.state = STATE_WAITING_AUTH_R
+        self.last_activity = time.time()
         return self._wire(payload)
 
     def end(self):
@@ -239,9 +267,28 @@ class Session:
         result.event("ended")
         return result
 
+    def reset(self):
+        """Abandon whatever is in progress and return to the start state.
+
+        Ending an encrypted conversation tells the peer; abandoning a
+        half-finished handshake has nobody to tell, but both leave the session
+        usable again, which is what a user asking to start over wants.
+        """
+        if self.state == STATE_ENCRYPTED:
+            return self.end()
+        return self._abandon_dake(Result(), None)
+
     def expire_if_idle(self, now=None):
-        """Expire an idle session, per the spec's Session Expiration section."""
+        """Expire an idle session, per the spec's Session Expiration section.
+
+        This also collects handshakes that were started and never answered,
+        which would otherwise queue outgoing messages indefinitely.
+        """
         now = now or time.time()
+        if self.state in (STATE_WAITING_AUTH_R, STATE_WAITING_AUTH_I):
+            if now - self.last_activity < DAKE_TIMEOUT:
+                return None
+            return self._abandon_dake(Result(), "the OTRv4 handshake timed out")
         if self.state != STATE_ENCRYPTED:
             return None
         if now - self.last_activity < SESSION_EXPIRY:
@@ -461,6 +508,7 @@ class Session:
         self._last_auth_r = wire
         result.to_send.extend(wire)
         self.state = STATE_WAITING_AUTH_I
+        self.last_activity = time.time()
         return result
 
     def _resend_identity(self):
@@ -542,11 +590,10 @@ class Session:
 
         reason = their_profile.validate(sender_tag)
         if reason:
-            result.event("error", "invalid client profile: %s" % reason)
-            return result
+            return self._abandon_dake(
+                result, "invalid client profile: %s" % reason)
         if not crypto.dh_is_valid(A) or not crypto.dh_is_valid(their_dh_first):
-            result.event("error", "invalid DH key in Auth-R")
-            return result
+            return self._abandon_dake(result, "invalid DH key in Auth-R")
 
         self.their_instance_tag = sender_tag
         self.their_profile = their_profile
@@ -565,8 +612,7 @@ class Session:
         ring = [self.account.forging_key, their_profile.public_key,
                 dake["our_ecdh"][1]]
         if not ringsig.verify(ring, sigma, transcript):
-            result.event("error", "Auth-R authentication failed")
-            return result
+            return self._abandon_dake(result, "Auth-R authentication failed")
 
         result.to_send.extend(self._send_auth_i(their_profile, X, A))
         result.event("established", self.their_fingerprint())
@@ -627,8 +673,7 @@ class Session:
         ring = [their_profile.public_key, self.account.forging_key,
                 dake["our_ecdh"][1]]
         if not ringsig.verify(ring, sigma, transcript):
-            result.event("error", "Auth-I authentication failed")
-            return result
+            return self._abandon_dake(result, "Auth-I authentication failed")
 
         self.ratchet.init_as_alice(
             dake["K"],
