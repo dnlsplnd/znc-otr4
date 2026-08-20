@@ -20,6 +20,12 @@ that keeps both sides in step:
 
 Both parties therefore make the same DH-versus-hash decision for any given
 ratchet, which is the property the brace key actually depends on.
+
+No ratchet may be skipped: each one publishes its ECDH and DH keys on its
+first message, and the next ratchet chains off them, so a ratchet that sends
+nothing leaves the peer unable to follow any that come after it.  Rotations
+therefore happen only in `prepare_send`, and only for a chain that has
+already carried a message.
 """
 
 from . import crypto, ed448
@@ -193,7 +199,16 @@ class DoubleRatchet:
         if not self.sending_ready:
             raise RatchetError("sending chain is not initialized")
         if self.need_ratchet:
-            self._rotate_sender()
+            # Only a sending ratchet we have actually sent in may be rotated
+            # away.  A ratchet's public keys reach the peer on its first
+            # message, so rotating an unused one buries them: the peer never
+            # learns the ECDH and DH keys that ratchet contributed, and every
+            # later ratchet -- which chains off them -- is undecryptable to
+            # them forever.  The one that starts out unused is the sending
+            # chain `init_as_bob` builds, so this is exactly the case where
+            # the peer speaks first and we reply.
+            if self.j > 0:
+                self._rotate_sender()
             self.need_ratchet = False
 
         chain_key = self.chain_key_s

@@ -439,6 +439,42 @@ class OTRModuleTest(unittest.TestCase):
         self.assertTrue(any("FAILED" in line
                             for line in self.alice.drain_module()))
 
+    def test_smp_works_when_the_peer_who_did_not_start_authenticates(self):
+        """The reported failure: 'auth' stalls and messages go unreadable.
+
+        Whoever answers the handshake holds a sending ratchet whose public
+        keys have never been on the wire.  Rotating it away on the first
+        reply stranded the peer, so SMP -- which sets the flag that makes an
+        undecryptable message silent -- simply stopped, and the first ordinary
+        message after it reported an authentication failure.
+        """
+        self.establish()
+        self.bob.command("auth alice hunter2")
+        self.wire.pump()
+        self.alice.command("respond bob hunter2")
+        self.wire.pump()
+
+        entry = self.bob.module.store.get_fingerprint("testnet", "alice")
+        self.assertTrue(entry["trusted"], "bob should trust alice")
+        entry = self.alice.module.store.get_fingerprint("testnet", "bob")
+        self.assertTrue(entry["trusted"], "alice should trust bob")
+
+    def test_the_peer_who_did_not_start_may_speak_first(self):
+        """Same root cause, reached without SMP: reply after being spoken to."""
+        self.establish()
+        self.alice.drain_module()
+        self.bob.drain_module()
+
+        self.bob.send("alice", "you there?")
+        self.wire.pump()
+        self.alice.send("bob", "i am here")
+        self.wire.pump()
+
+        self.assertEqual(self.wire.shown_to(self.alice), ["you there?"])
+        self.assertEqual(self.wire.shown_to(self.bob), ["i am here"])
+        for line in self.alice.drain_module() + self.bob.drain_module():
+            self.assertNotIn("Unreadable", line)
+
     def test_trust_command_marks_a_fingerprint_verified(self):
         self.establish()
         self.alice.command("trust bob")
