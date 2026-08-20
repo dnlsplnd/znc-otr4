@@ -434,6 +434,14 @@ fragmentation and reassembly, actions, SMP success and failure, policy
 handling, renames, quits, persistence across a reload, and that encryption
 failure never falls back to plaintext.
 
+**`tests/test_interop.py`** runs this module against the actual HexChat
+plugin, both loaded into one process with their own fake hosts. The two share
+the protocol implementation but not the glue, and the glue is where the
+participant identifiers come from — so a divergence there is invisible to
+either side's own tests and shows up only as a handshake that will not
+authenticate. It skips unless `hexchat-otr4` is checked out beside this
+project, or `HEXCHAT_OTR4` points at it.
+
 **`tests/test_loader.py`** guards the import layout described above by
 executing ZNC's real `ZNCModuleFinder` with a stubbed module-directory
 registry. It needs `znc-modpython` installed, or `ZNC_MODPYTHON_PY` pointing at
@@ -480,9 +488,11 @@ This is deliberately kept separate from the name used for storage, which stays
 tied to ZNC's label so that your keys and fingerprints do not move when a
 server changes what it advertises.
 
-If the other end derives something different — a client that uses its own
-configured name for the network, say — set the override on one side so they
-match. `status` and `network` both print the identity in use.
+`hexchat-otr4` derives it the same way, from the same ISUPPORT token, so the
+two interoperate without either side configuring anything. If the other end
+derives something different — a client that uses its own configured name for
+the network, say — set the override on one side so they match. `status` and
+`network` both print the identity in use.
 
 ## Troubleshooting
 
